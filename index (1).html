@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Renk Analizi</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:900px;margin:auto;padding:16px;background:#f4f6f8}
+section{background:#fff;border-radius:10px;padding:14px;margin-bottom:12px}
+input,select,button{padding:7px;margin:4px 0;font:inherit}
+canvas{max-width:100%;touch-action:none;border:1px solid #ccc}
+#karar{font-size:2rem;font-weight:700}
+table{border-collapse:collapse;width:100%;font-size:.85rem}td,th{border:1px solid #ccc;padding:5px}
+</style></head><body>
+<h1>Renk Analizi (ΔE)</h1>
+<section>
+<label>Gemini API anahtarı <input id="key" type="password" autocomplete="off"></label>
+<label>Model <select id="model"><option>gemini-3.8-flash</option><option>gemini-3.6-flash</option><option>gemini-3.5-flash-lite</option></select></label><br>
+<label>ΔE sınırı <input id="sinir" type="number" value="10" style="width:5em"></label>
+</section>
+<section>
+<input id="dosya" type="file" accept="image/*"><br>
+Sürükleyerek seç:
+<label><input type="radio" name="m" value="beyaz" checked> 1) Beyaz kâğıt</label>
+<label><input type="radio" name="m" value="ref"> 2) Referans renk</label>
+<label><input type="radio" name="m" value="ornek"> 3) Örnek</label><br>
+<canvas id="c"></canvas>
+<p id="bilgi">Beyaz: seçilmedi | Referans: seçilmedi</p>
+<label>Gerçek durum (test için) <select id="gercek"><option value="">-</option><option>OK</option><option>NOK</option></select></label>
+<button id="olc">ÖLÇ ve KONTROL ET</button> <span id="durum"></span>
+</section>
+<section><div id="karar">-</div><p id="sonuc"></p><p id="gem"></p></section>
+<section>
+<table><thead><tr><th>No</th><th>Fotoğraf</th><th>Beklenen</th><th>RGB</th><th>ΔE</th><th>Sistem</th><th>Gemini</th><th>Doğru mu?</th></tr></thead><tbody id="tb"></tbody></table>
+<p id="oran"></p>
+</section>
+<script>
+const $=id=>document.getElementById(id),c=$('c'),x=c.getContext('2d',{willReadFrequently:true});
+let img,ad,bas,beyaz=null,ref=null,ornek=null,no=0,say=0,dogru=0;
+
+$('dosya').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  img=await createImageBitmap(f);ad=f.name;ornek=null;
+  const o=Math.min(1,1200/Math.max(img.width,img.height));
+  c.width=img.width*o;c.height=img.height*o;ciz();
+  $('karar').textContent='-';$('sonuc').textContent=$('gem').textContent='';$('gercek').value='';
+};
+const ciz=()=>x.drawImage(img,0,0,c.width,c.height);
+const nokta=e=>{const r=c.getBoundingClientRect();return[(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height];};
+c.onpointerdown=e=>{bas=nokta(e);c.setPointerCapture(e.pointerId);};
+c.onpointerup=e=>{
+  if(!img||!bas)return;const s=nokta(e);
+  const X=Math.max(0,Math.min(s[0],bas[0])),Y=Math.max(0,Math.min(s[1],bas[1])),W=Math.abs(s[0]-bas[0]),H=Math.abs(s[1]-bas[1]);
+  bas=null;if(W<5||H<5)return;
+  ciz();const d=x.getImageData(X,Y,W,H).data;
+  const t=[0,0,0];for(let i=0;i<d.length;i+=4)for(let k=0;k<3;k++)t[k]+=d[i+k];
+  const rgb=t.map(v=>v/(d.length/4));
+  const kirp=document.createElement('canvas');kirp.width=W;kirp.height=H;kirp.getContext('2d').drawImage(c,X,Y,W,H,0,0,W,H);
+  const secim={rgb,jpg:kirp.toDataURL('image/jpeg',.9).split(',')[1]};
+  const m=document.querySelector('[name=m]:checked').value;
+  if(m==='beyaz')beyaz=rgb;
+  else if(!beyaz)return alert('Önce beyaz kâğıdı seç.');
+  else if(m==='ref')ref={...secim,duz:duzelt(rgb)};
+  else ornek=secim;
+  x.strokeStyle='red';x.lineWidth=3;x.strokeRect(X,Y,W,H);
+  $('bilgi').textContent=`Beyaz: ${beyaz?beyaz.map(Math.round).join(', '):'seçilmedi'} | Referans: ${ref?ref.duz.map(Math.round).join(', '):'seçilmedi'}`;
+};
+// Beyaz dengesi: beyaz kâğıt her kanalda 240 olacak şekilde ölçekle
+const duzelt=rgb=>rgb.map((v,i)=>Math.min(255,v*240/Math.max(beyaz[i],1)));
+// sRGB -> XYZ (D65) -> Lab
+function lab(rgb){
+  const[r,g,b]=rgb.map(v=>{v/=255;return v>.04045?((v+.055)/1.055)**2.4:v/12.92;});
+  const f=t=>t>.008856?Math.cbrt(t):7.787*t+16/116;
+  const X=f((.4124*r+.3576*g+.1805*b)/.95047),Y=f(.2126*r+.7152*g+.0722*b),Z=f((.0193*r+.1192*g+.9505*b)/1.08883);
+  return[116*Y-16,500*(X-Y),200*(Y-Z)];
+}
+async function gemini(){
+  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${$('model').value}:generateContent`,{
+    method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
+    body:JSON.stringify({contents:[{parts:[
+      {text:'İlk görüntü referans renk, ikincisi örnek. Yalnızca JSON döndür: {"renk":"örneğin renk adı","karar":"OK veya NOK"}. İki renk gözle aynı tonsa OK.'},
+      {inline_data:{mime_type:'image/jpeg',data:ref.jpg}},{inline_data:{mime_type:'image/jpeg',data:ornek.jpg}}
+    ]}],generationConfig:{responseMimeType:'application/json'}})
+  });
+  const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
+  return JSON.parse(j.candidates[0].content.parts.map(p=>p.text||'').join(''));
+}
+$('olc').onclick=async()=>{
+  if(!ref||!ornek)return alert('Referans ve örnek bölgesini seç.');
+  if(!$('key').value.trim())return alert('API anahtarını gir.');
+  $('olc').disabled=true;
+  const rgb=duzelt(ornek.rgb),a=lab(rgb),b=lab(ref.duz);
+  const dE=Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]),sinir=+$('sinir').value;
+  const karar=dE<=sinir?'OK':'NOK',sinif=dE<=sinir/2?'aynı':dE<=sinir?'yakın':'farklı';
+  $('karar').textContent=karar;$('karar').style.color=karar==='OK'?'#137333':'#b3261e';
+  $('sonuc').textContent=`RGB: ${rgb.map(Math.round).join(', ')} | Lab: ${a.map(v=>v.toFixed(1)).join(', ')} | ΔE: ${dE.toFixed(1)} | Sınıf: ${sinif}`;
+  $('durum').textContent='Gemini soruluyor...';
+  let g='-';
+  try{
+    const y=await gemini();g=`${y.renk} / ${y.karar}`;
+    $('gem').textContent=`Gemini: ${g} (${y.karar===karar?'sistemle uyumlu':'sistemle farklı, elle kontrol et'})`;
+    $('durum').textContent='';
+  }catch(e){$('durum').textContent='Gemini hatası: '+e.message;}
+  const bek=$('gercek').value;
+  if(bek){say++;if(bek===karar)dogru++;$('oran').textContent=`Doğruluk: ${dogru}/${say} = %${Math.round(100*dogru/say)}`;}
+  const tr=$('tb').insertRow();
+  [++no,ad,bek,rgb.map(Math.round).join(', '),dE.toFixed(1),karar,g,bek?(bek===karar?'Evet':'Hayır'):''].forEach(v=>tr.insertCell().textContent=v);
+  $('olc').disabled=false;
+};
+</script></body></html>
